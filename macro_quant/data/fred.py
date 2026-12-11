@@ -243,6 +243,22 @@ class FREDDataFeed(DataFeed):
                 dashboard[key] = indicator
         return dashboard
 
+    # ── Curve history ──
+
+    def get_curve_history(self, start: date, end: date | None = None) -> pd.DataFrame:
+        """
+        Daily Treasury curve history, one column per tenor ("1M" ... "30Y"), in decimal.
+        Keeps only the days on which every available tenor is published, the
+        input pca_curve_scenarios expects.
+        """
+        columns: dict[str, pd.Series] = {}
+        for tenor, (series_id, _years) in TREASURY_SERIES.items():
+            try:
+                columns[tenor] = self.get_history(series_id, start, end)["value"] / 100
+            except Exception as e:
+                logger.debug("Skipping unavailable tenor %s: %s", tenor, e)
+        return pd.DataFrame(columns).dropna()
+
     # ── Spreads ──
 
     def get_spread_history(

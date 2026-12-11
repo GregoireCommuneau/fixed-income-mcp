@@ -7,7 +7,7 @@ Tools exposed to Claude (11 tools):
   - get_macro_dashboard      → FRED macro indicators (CPI/PCE as YoY%) + chart PNG
   - get_bond_etf_universe    → bond ETFs enriched via Yahoo
   - analyze_portfolio        → metrics + risk + allocation chart PNG
-  - stress_test_portfolio    → rate stress tests + chart PNG
+  - stress_test_portfolio    → multi-factor and PCA curve stress tests + chart PNG
   - run_alerts               → alert system evaluation
   - get_spread_history       → FRED spread history + chart PNG
   - compute_bond_metrics     → YTM / Duration / Convexity for a bond
@@ -38,7 +38,7 @@ from macro_quant.analytics.charts import (
     chart_yield_curve,
 )
 from macro_quant.analytics.fixed_income import FixedIncomeEngine, YieldCurveAnalytics
-from macro_quant.analytics.risk import PositionRisk, RiskEngine
+from macro_quant.analytics.risk import MACRO_SCENARIOS, PositionRisk, RiskEngine
 from macro_quant.config import load_settings
 from macro_quant.data.fred import FREDDataFeed
 from macro_quant.data.yahoo import BOND_ETF_UNIVERSE, YahooDataFeed
@@ -324,20 +324,8 @@ class MacroQuantMCPServer:
         # Multi-factor stress test (same methodology as stress_test_portfolio)
         risk_data: dict[str, Any] = {}
         if metrics.portfolio_dv01 and metrics.total_market_value:
-            positions_risk = []
-            for ticker, pos in updated_portfolio.positions.items():
-                mv = pos.market_value or 0
-                meta = BOND_ETF_UNIVERSE.get(ticker, {})
-                positions_risk.append(PositionRisk(
-                    ticker=ticker,
-                    market_value=mv,
-                    dv01=pos.dv01 or 0,
-                    spread_dv01=pos.spread_dv01 or 0,
-                    risk_category=meta.get("risk_category", "treasury"),
-                    convexity_dollar=0.5 * (meta.get("convexity", 0.0) * 100) * mv,
-                ))
             stress = self._risk_engine.stress_test_v2(
-                positions_risk, metrics.total_market_value,
+                self._positions_risk(updated_portfolio), metrics.total_market_value,
             )
             risk_data["stress_tests"] = stress
             risk_data["stress_test_summary"] = self._risk_engine.format_stress_test(stress)
@@ -373,6 +361,8 @@ class MacroQuantMCPServer:
     def stress_test_portfolio(
         self,
         custom_scenarios: dict[str, Any] | None = None,
+        include_pca_scenarios: bool = False,
+        pca_lookback_days: int = 1095,
     ) -> dict[str, Any]:
         """
         [MCP TOOL] Multi-factor stress tests: rate + spread + convexity.
@@ -381,7 +371,12 @@ class MacroQuantMCPServer:
         custom_scenarios accepts two formats:
           - Simple: {"name": shock_in_bps} → applied as rate-only shock
           - Multi-factor: {"name": {"rates_bps": ..., "ig_spread_bps": ..., "hy_spread_bps": ..., "em_spread_bps": ...}}
-        If omitted, uses calibrated macro scenarios (Recession, Stagflation, Credit Crunch, QE Rally, Soft Landing).
+        If omitted, uses the expert-judgement macro scenarios (Recession, Stagflation, Credit Crunch, QE Rally, Soft Landing).
+
+        include_pca_scenarios adds ±2σ level, slope and curvature shocks estimated
+        by PCA on the FRED Treasury curve over pca_lookback_days. They are applied
+        tenor by tenor at each position's duration, so a steepener hits long ETFs
+        and short ETFs differently.
         """
         # Update prices via Yahoo avant calcul
         tickers = list(self._portfolio.positions.keys())
@@ -397,21 +392,7 @@ class MacroQuantMCPServer:
         if not metrics.portfolio_dv01 or not metrics.total_market_value:
             return {"error": "Portfolio has no DV01 data. Enrich bonds with market prices first."}
 
-        # Build per-position risk profile
-        positions_risk = []
-        for ticker, pos in updated.positions.items():
-            mv = pos.market_value or 0
-            meta = BOND_ETF_UNIVERSE.get(ticker, {})
-            category = meta.get("risk_category", "treasury")
-            cvx = meta.get("convexity", 0.0)
-            positions_risk.append(PositionRisk(
-                ticker=ticker,
-                market_value=mv,
-                dv01=pos.dv01 or 0,
-                spread_dv01=pos.spread_dv01 or 0,
-                risk_category=category,
-                convexity_dollar=0.5 * (cvx * 100) * mv,  # iShares convention → textbook (×100)
-            ))
+        positions_risk = self._positions_risk(updated)
 
         # Normalize custom_scenarios: support simple format {name: bps}
         scenarios = None
@@ -430,6 +411,23 @@ class MacroQuantMCPServer:
                         "breakeven_bps": 0,
                     }
 
+        pca_info: dict[str, Any] = {}
+        if include_pca_scenarios:
+            history = self._fred.get_curve_history(date.today() - timedelta(days=pca_lookback_days))
+            pca = RiskEngine.pca_curve_scenarios(history)
+            if pca:
+                scenarios = {**(scenarios if scenarios is not None else MACRO_SCENARIOS), **pca}
+                pca_info = {
+                    "pca_lookback_days": pca_lookback_days,
+                    "pca_observations": len(history),
+                    "pca_explained_variance_pct": {
+                        name.rsplit(" ", 1)[0]: sc["_explained_variance"]
+                        for name, sc in pca.items() if name.endswith("+2σ")
+                    },
+                }
+            else:
+                pca_info = {"pca_warning": f"not enough curve history ({len(history)} days) for PCA"}
+
         results = self._risk_engine.stress_test_v2(
             positions_risk,
             metrics.total_market_value,
@@ -440,9 +438,33 @@ class MacroQuantMCPServer:
             "portfolio_dv01": metrics.portfolio_dv01,
             "total_market_value": metrics.total_market_value,
             "scenarios": results,
+            **pca_info,
             "summary": self._risk_engine.format_stress_test(results),
             "chart": chart_path,
         }
+
+    @staticmethod
+    def _positions_risk(portfolio: Portfolio) -> list[PositionRisk]:
+        """
+        Per-position risk profile for the stress tests. Sensitivities come from
+        the BOND_ETF_UNIVERSE reference table (static, not fetched live). The
+        rate exposure is placed at the ETF's average duration on the curve, a
+        single-bucket approximation used by the PCA curve scenarios.
+        """
+        positions_risk = []
+        for ticker, pos in portfolio.positions.items():
+            mv = pos.market_value or 0
+            meta = BOND_ETF_UNIVERSE.get(ticker, {})
+            positions_risk.append(PositionRisk(
+                ticker=ticker,
+                market_value=mv,
+                dv01=pos.dv01 or 0,
+                spread_dv01=pos.spread_dv01 or 0,
+                risk_category=meta.get("risk_category", "treasury"),
+                convexity_dollar=0.5 * (meta.get("convexity", 0.0) * 100) * mv,  # iShares convention → textbook (×100)
+                rate_tenor=meta.get("avg_duration"),
+            ))
+        return positions_risk
 
     def run_alerts(self) -> dict[str, Any]:
         """
@@ -669,8 +691,21 @@ class MacroQuantMCPServer:
                                         "Custom scenarios. Two formats accepted: "
                                         "simple {name: bps} for rate-only shocks, or "
                                         "multi-factor {name: {rates_bps, ig_spread_bps, hy_spread_bps, em_spread_bps, breakeven_bps}}. "
-                                        "Defaults to calibrated macro scenarios (Recession, Stagflation, Credit Crunch, QE Rally, Soft Landing)."
+                                        "Defaults to expert-judgement macro scenarios (Recession, Stagflation, Credit Crunch, QE Rally, Soft Landing)."
                                     ),
+                                },
+                                "include_pca_scenarios": {
+                                    "type": "boolean",
+                                    "default": False,
+                                    "description": (
+                                        "Add ±2σ level/slope/curvature curve shocks estimated by PCA on FRED Treasury history, "
+                                        "applied tenor by tenor at each position's duration."
+                                    ),
+                                },
+                                "pca_lookback_days": {
+                                    "type": "integer",
+                                    "default": 1095,
+                                    "description": "Calendar days of curve history for the PCA (default 3 years).",
                                 },
                             },
                         },

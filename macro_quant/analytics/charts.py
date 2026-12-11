@@ -232,10 +232,17 @@ def chart_stress_test(scenarios: dict[str, dict[str, Any]], portfolio_dv01: floa
         for sname, data in scenarios.items():
             shocks = data.get("shocks", {})
             parts = []
-            for key, label in shock_keys:
-                val = shocks.get(key, 0)
-                if val:
-                    parts.append(f"{label} {val:+d}")
+            curve = shocks.get("_curve_shocks")
+            if curve:
+                # Non-parallel (PCA) scenario: show the curve, not its average
+                for tenor in ("2Y", "5Y", "10Y", "30Y"):
+                    if tenor in curve:
+                        parts.append(f"{tenor} {curve[tenor]:+.0f}")
+            else:
+                for key, label in shock_keys:
+                    val = shocks.get(key, 0)
+                    if val:
+                        parts.append(f"{label} {val:+.0f}")
             lines.append(f"{sname}:")
             lines.append(f"  {' │ '.join(parts)}")
 
