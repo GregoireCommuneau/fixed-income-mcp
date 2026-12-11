@@ -6,7 +6,7 @@
 
 **A fixed income and macro research engine that gives an AI real, auditable market data, built as a production service rather than a notebook.**
 
-Large language models reason well about markets but have no access to the numbers. MacroQuant closes that gap. It exposes a fixed income and risk engine (bond math, multi-factor stress tests, tail-aware VaR) to an AI assistant through the Model Context Protocol (MCP). The assistant can then answer a question like "what happens to my portfolio in a stagflation scenario?" with a decomposed, reproducible P&L instead of a plausible guess. The code is fully typed, linted, tested (95 tests), containerised and validated by CI.
+Large language models reason well about markets but have no access to the numbers. MacroQuant closes that gap. It exposes a fixed income and risk engine (bond math, multi-factor stress tests, tail-aware VaR) to an AI assistant through the Model Context Protocol (MCP). The assistant can then answer a question like "what happens to my portfolio in a stagflation scenario?" with a decomposed, reproducible P&L instead of a plausible guess. The code is fully typed, linted, tested (112 tests), containerised and validated by CI.
 
 ## Table of Contents
 
@@ -62,7 +62,7 @@ Each point states the problem it solves, the choice made, and the evidence.
 
 ### Grounding the model in live data
 
-The model should never guess a number that exists. Every capability is a tool backed by a live source: FRED for the Treasury curve and macro indicators, Yahoo Finance for ETF prices. One request resolves to a tool call that returns sourced, decomposed numbers:
+The model should never guess a number that exists. Every capability is a tool backed by a live source: FRED for the Treasury curve and macro indicators, Yahoo Finance for ETF prices. One limit to keep in mind: the ETFs' risk characteristics (duration, spread duration, convexity) come from a static reference table, `BOND_ETF_UNIVERSE`, that is not refreshed from the issuers; only their prices are live. One request resolves to a tool call that returns sourced, decomposed numbers:
 
 ```
 > "What happens to my portfolio in a stagflation scenario?"
@@ -78,14 +78,14 @@ The engine computed the -$58,025; the model only explained it.
 
 ### Stress tests that reflect how markets break
 
-A naive stress test ("rates +100bp") misrepresents real stress. In a recession, rates fall while credit spreads blow out, and a single-factor shock cannot express that. Here, scenarios are multi-factor and calibrated on historical episodes. Each one moves rates, IG/HY/EM spreads and inflation breakevens independently, and the P&L is decomposed:
+A naive stress test ("rates +100bp") misrepresents real stress. In a recession, rates fall while credit spreads blow out, and a single-factor shock cannot express that. Here, scenarios are multi-factor. Each one moves rates, IG/HY/EM spreads and inflation breakevens independently, and the P&L is decomposed:
 
 ```
 dP ~= -D_rate * dr  -  D_spread * ds  +  D_be * dbe  +  0.5 * C * (dy)^2
         rate            spread           breakeven        convexity
 ```
 
-The five calibrated scenarios (shocks in bps) encode genuinely different regimes:
+The five preset scenarios (shocks in bps) encode genuinely different regimes. They are set by judgement, not estimated from data: treat them as illustrative regimes, and pass custom scenarios for any figure that matters.
 
 | Scenario | Rates | IG | HY | EM | Breakeven |
 |----------|------:|---:|---:|---:|----------:|
@@ -95,7 +95,9 @@ The five calibrated scenarios (shocks in bps) encode genuinely different regimes
 | QE Rally | -50 | -30 | -100 | -80 | +20 |
 | Soft Landing | -25 | -10 | -20 | -15 | +5 |
 
-Recession and Stagflation move rates in opposite directions, a distinction a single-factor model cannot make. A PCA mode also derives level, slope and curvature shocks empirically from historical curve moves.
+Recession and Stagflation move rates in opposite directions, a distinction a single-factor model cannot make.
+
+The preset scenarios are parallel in rates. For curve shape, `stress_test_portfolio` can add data-driven scenarios (`include_pca_scenarios`): a PCA of daily FRED Treasury curve changes gives ±2σ level, slope and curvature shocks, tenor by tenor. Each shock is applied at the point of the curve where a position's rate risk sits, so a steepener costs the long end and pays the short end instead of averaging out to zero. A bond with key-rate DV01s is shocked tenor by tenor. An ETF has no such decomposition here, so its whole DV01 is placed at its average duration: a single-bucket approximation that captures level and slope but understates curvature risk for barbell-shaped funds.
 
 ### Getting TIPS right
 
@@ -103,14 +105,16 @@ Treating every bond as sensitive to nominal rates is wrong for TIPS, which respo
 
 ### Bond math to a professional standard
 
-"Good enough" bond math quietly produces wrong risk numbers: mishandled accrued interest, a duration that ignores the coupon schedule, a solver that fails to converge. The `FixedIncomeEngine` follows Bloomberg/ISDA conventions:
+"Good enough" bond math quietly produces wrong risk numbers: mishandled accrued interest, a duration that ignores the coupon schedule, a solver that fails to converge. The `FixedIncomeEngine` covers the standard toolkit:
 
-- YTM solved from price by Newton-Raphson, with a bisection fallback.
-- Duration and convexity computed both analytically and by bump-and-reprice (`effective_duration`), the latter being correct for bonds with optionality.
+- YTM solved from price by Newton-Raphson. The yield is bounded to [0, 200%], so negative yields are not supported.
+- Duration and convexity computed both analytically and by bump-and-reprice (`effective_duration`). Both reprice the same option-free cash flows, so they agree on vanilla bonds; capturing call or put optionality would need an option model, which is not implemented.
 - Key rate durations decompose sensitivity along the curve.
 - Four day-count conventions (ACT/ACT, 30/360, ACT/360, ACT/365) for correct accrued interest.
 
 On a 5Y bond priced at 97, the analytical and effective durations agree (4.47y), as they should for a vanilla bond.
+
+Known simplifications: the cash-flow schedule assumes settlement on a coupon date and rounds the life to a whole number of periods (no odd first or last coupon), while accrued interest uses the actual dates. The engine serves `compute_bond_metrics` for individual bonds; the ETF portfolio relies on the reference durations described above.
 
 ### Risk measures that respect fat tails
 
@@ -140,7 +144,7 @@ The target is software engineering on a trading desk, so correct analytics in an
 |---|---|
 | Type safety | Full mypy pass, Pydantic models, catches None-handling bugs before runtime |
 | Static analysis | ruff clean (pyflakes, bugbear, import hygiene, modern syntax) |
-| Testing | 95 pytest cases over pricing, portfolio, risk and VaR backtest logic |
+| Testing | 112 pytest cases over pricing, portfolio, risk and VaR backtest logic |
 | Observability | structured logging per module, no silently swallowed errors |
 | Configuration | validated settings (pydantic-settings); a missing key fails with a clear message, not a traceback |
 | Packaging | multi-stage Dockerfile, non-root runtime user, secrets injected at runtime |
@@ -308,7 +312,7 @@ Eleven tools are exposed to the assistant. Tools that produce a figure also retu
 | `get_bond_etf_universe` | Enriched data for 9 reference bond ETFs |
 | `compute_bond_metrics` | YTM, clean/dirty price, duration (Macaulay, modified, effective), convexity, DV01 for one bond |
 | `analyze_portfolio` | Live-priced portfolio metrics, multi-factor stress tests, allocation chart |
-| `stress_test_portfolio` | Multi-factor stress tests (5 calibrated scenarios or custom) with full decomposition |
+| `stress_test_portfolio` | Multi-factor stress tests (5 preset scenarios or custom, optional PCA curve shocks) with full decomposition |
 | `run_alerts` | Evaluate registered alerts against current market data |
 | `get_spread_history` | Spread between two FRED series with percentile ranking |
 | `get_correlation_matrix` | Correlation of ETF daily returns (Ledoit-Wolf shrinkage when available) |
@@ -318,7 +322,7 @@ Eleven tools are exposed to the assistant. Tools that produce a figure also retu
 Selected parameters:
 
 - `compute_bond_metrics`: `ticker`, `coupon_rate` (% e.g. 4.5), `maturity_date` ("YYYY-MM-DD"), and at least one of `price` (% of par) or `ytm`; optional `face_value` (1000), `frequency` (1/2/4).
-- `stress_test_portfolio`: `custom_scenarios`, either simple `{name: bps}` (rate-only) or multi-factor `{name: {rates_bps, ig_spread_bps, hy_spread_bps, em_spread_bps, breakeven_bps}}`.
+- `stress_test_portfolio`: `custom_scenarios`, either simple `{name: bps}` (rate-only) or multi-factor `{name: {rates_bps, ig_spread_bps, hy_spread_bps, em_spread_bps, breakeven_bps}}`; `include_pca_scenarios` (false) adds ±2σ level, slope and curvature curve shocks estimated over `pca_lookback_days` (1095) of FRED history.
 - `get_correlation_matrix`: `tickers` (default 8 bond ETFs), `days` (default 252).
 - `get_spread_history`: `series_a`, `series_b` (FRED IDs), `days` (default 365).
 - `backtest_var`: `tickers` (one ETF, or several for their equal-weight portfolio; default TLT, LQD, HYG), `years` (10), `confidences` ([0.95, 0.99]), `window` (250).
@@ -343,7 +347,7 @@ Treasury tenors 1M to 30Y map to the `DGS...` series. Macro indicators include C
 | TIP | iShares TIPS Bond ETF | 6.8y | 7.5y | tips | 0.0y |
 | BND | Vanguard Total Bond Market | 6.5y | 8.9y | ig | 3.5y |
 
-Risk category selects which spread shock applies in stress tests. Spread duration measures OAS sensitivity separately from rate duration.
+Risk category selects which spread shock applies in stress tests. Spread duration measures OAS sensitivity separately from rate duration. These characteristics are static reference values in `data/yahoo.py`, not fetched: check them against the issuers' fact sheets before relying on a figure.
 
 ## Models and analytics
 
@@ -351,9 +355,9 @@ Models (Pydantic v2, immutable). `Instrument` (abstract) with `Bond`, `BondETF`,
 
 Analytics (stateless engines):
 
-- `FixedIncomeEngine`: cash flows, price and YTM (Newton-Raphson with bisection), Macaulay/modified/effective duration, convexity, DV01, key rate durations, day-count conventions.
+- `FixedIncomeEngine`: cash flows, price and YTM (Newton-Raphson), Macaulay/modified/effective duration, convexity, DV01, key rate durations, day-count conventions.
 - `YieldCurveAnalytics`: carry, rolldown, breakeven rate change.
-- `RiskEngine`: VaR (historical, parametric, Cornish-Fisher), CVaR, EWMA volatility, geometric Sharpe, Calmar, max drawdown, multi-factor stress tests, PCA curve scenarios.
+- `RiskEngine`: VaR (historical, parametric, Cornish-Fisher), CVaR, EWMA volatility, realised compound annual return and the Sharpe ratio on it, Calmar, max drawdown, multi-factor stress tests, PCA curve scenarios applied tenor by tenor.
 - `charts`: six dark-themed PNGs (yield curve, stress test, allocation, spread history, macro dashboard, correlation heatmap).
 
 Alert conditions: `ThresholdCondition`, `CrossoverCondition`, `SpreadCondition`, `ZScoreCondition`; severities INFO, WARNING, CRITICAL; a cooldown prevents spam. Pre-configured: 2s10s inversion (CRITICAL), HY OAS above 500bp, 10Y above 5%, 10Y breakeven above 3%.
@@ -368,7 +372,7 @@ macro_quant/
   models/                  # instruments, yield_curve, portfolio, alerts (immutable)
   analytics/               # fixed_income, risk, backtest, charts (stateless)
   mcp_server/server.py     # MacroQuantMCPServer (facade + MCP protocol)
-  tests/                   # 95 pytest cases (fixed income, portfolio, risk, backtest)
+  tests/                   # 112 pytest cases (fixed income, portfolio, risk, backtest)
 scripts/var_backtest_report.py  # reproduces the VaR backtest results
 docs/var-backtest-guide.md      # VaR backtest theory, formulas, worked examples
 ```
@@ -379,7 +383,7 @@ Supporting files: `pyproject.toml` (ruff and mypy config, `dev` extras), `Docker
 
 ```bash
 pip install -e ".[dev]"          # test, lint and type tooling
-pytest macro_quant/tests/ -q     # 95 tests
+pytest macro_quant/tests/ -q     # 112 tests
 ruff check macro_quant/          # lint
 mypy                             # type-check
 ```

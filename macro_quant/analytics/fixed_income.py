@@ -2,7 +2,7 @@
 analytics/fixed_income.py
 Professional-grade fixed income calculations.
 
-Formulas follow Bloomberg/ISDA conventions:
+Standard market formulas:
   - Dirty price (full price) = Clean price + Accrued Interest
   - YTM via Newton-Raphson on dirty price
   - Macaulay & Modified Duration (analytical)
@@ -265,11 +265,12 @@ class FixedIncomeEngine:
         bump_bps: float = 25,
     ) -> float:
         """
-        Effective (OAD) duration via bump & reprice.
+        Effective duration via bump & reprice.
         D_eff = (P_down - P_up) / (2 * P_0 * delta_y)
 
-        This is the only correct duration for callable/putable bonds.
-        For vanilla bonds, it converges to modified duration.
+        The pricer is option-free, so for vanilla bonds this converges to
+        modified duration. It is not an option-adjusted duration: a callable or
+        putable bond would need an option model inside the reprice.
         """
         dy = bump_bps / 10_000
         p0 = FixedIncomeEngine.dirty_price_from_ytm(
@@ -295,7 +296,7 @@ class FixedIncomeEngine:
         bump_bps: float = 25,
     ) -> float:
         """
-        Effective (OAC) convexity via bump & reprice.
+        Effective convexity via bump & reprice (option-free pricer, see effective_duration).
         C_eff = (P_down + P_up - 2*P_0) / (P_0 * delta_y^2)
         """
         dy = bump_bps / 10_000
