@@ -8,7 +8,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from macro_quant.analytics.risk import MACRO_SCENARIOS, PositionRisk, RiskEngine
+from macro_quant.analytics.risk import (
+    MACRO_SCENARIOS,
+    PositionRisk,
+    RiskEngine,
+    interpolate_curve_shock,
+    tenor_to_years,
+)
 
 
 @pytest.fixture
@@ -118,16 +124,30 @@ class TestVaR:
 
 class TestGeometricSharpe:
     def test_geometric_annualization(self, engine, sample_returns):
-        """Geometric return uses compounding, not arithmetic scaling."""
+        """Annualized return is the realised compound growth rate."""
         metrics = engine.compute_risk_metrics(sample_returns, 100_000)
-        arithmetic_ret = float(sample_returns.mean()) * 252
-        geometric_ret = metrics.annualized_return
-        # Geometric and arithmetic should be close but not identical
-        assert abs(geometric_ret - arithmetic_ret) < 0.05
-        # Geometric uses (1+r)^252 - 1, so it's a valid compounded return
-        mean_daily = float(sample_returns.mean())
-        expected_geo = (1 + mean_daily) ** 252 - 1
-        assert abs(geometric_ret - expected_geo) < 1e-10
+        expected = float((1 + sample_returns).prod()) ** (252 / len(sample_returns)) - 1
+        assert metrics.annualized_return == pytest.approx(expected, abs=1e-12)
+
+    def test_volatility_drag(self, engine):
+        """
+        Compounding the mean daily return ignores volatility drag. With 2% daily
+        vol the drag is about 0.02^2 / 2 * 252 = 5% a year, so the realised
+        geometric return must sit well below (1 + mean)^252 - 1.
+        """
+        rng = np.random.default_rng(0)
+        returns = pd.Series(rng.normal(0.0005, 0.02, 2520))
+        geo = engine.annualized_geometric_return(returns)
+        compounded_mean = (1 + float(returns.mean())) ** 252 - 1
+        assert compounded_mean - geo > 0.03
+
+    def test_sequence_up_down_loses_money(self, engine):
+        """+10% then -10% is a loss: the arithmetic mean (0) would say flat."""
+        returns = pd.Series([0.10, -0.10] * 126)
+        assert engine.annualized_geometric_return(returns) < 0
+
+    def test_total_loss(self, engine):
+        assert engine.annualized_geometric_return(pd.Series([0.01, -1.0, 0.02])) == -1.0
 
     def test_sharpe_with_ewma(self, engine, sample_returns):
         """Risk metrics should include EWMA vol."""
@@ -280,3 +300,91 @@ class TestMaxDrawdown:
         assert metrics.max_drawdown <= 0
         assert metrics.var_95 is not None
         assert metrics.var_95_cf is not None  # Cornish-Fisher VaR included
+
+
+class TestCurveShocks:
+    """Non-parallel scenarios (_curve_shocks) applied at each position's curve location."""
+
+    STEEPENER = {
+        "rates_bps": 0, "ig_spread_bps": 0, "hy_spread_bps": 0, "em_spread_bps": 0,
+        "breakeven_bps": 0,
+        "_curve_shocks": {"2Y": -50.0, "10Y": 0.0, "30Y": 50.0},
+    }
+
+    @staticmethod
+    def _treasury(ticker, dv01, tenor=None, krd=None):
+        return PositionRisk(
+            ticker=ticker, market_value=100_000, dv01=dv01, spread_dv01=0.0,
+            risk_category="treasury", convexity_dollar=0.0,
+            rate_tenor=tenor, key_rate_dv01=krd,
+        )
+
+    def test_tenor_parsing(self):
+        assert tenor_to_years("6M") == 0.5
+        assert tenor_to_years("1M") == pytest.approx(1 / 12)
+        assert tenor_to_years("10Y") == 10.0
+        assert tenor_to_years(7) == 7.0
+        with pytest.raises(ValueError):
+            tenor_to_years("ten years")
+
+    def test_interpolation_is_linear_and_flat_at_ends(self):
+        curve = {"2Y": -50.0, "10Y": 0.0, "30Y": 50.0}
+        assert interpolate_curve_shock(curve, 6.0) == pytest.approx(-25.0)
+        assert interpolate_curve_shock(curve, 20.0) == pytest.approx(25.0)
+        assert interpolate_curve_shock(curve, 0.5) == -50.0
+        assert interpolate_curve_shock(curve, 40.0) == 50.0
+
+    def test_steepener_hits_long_and_short_end_differently(self, engine):
+        """
+        A steepener has a zero average shock: the old parallel treatment gave 0 P&L.
+        Applied at each position's duration, the long bond loses and the short one gains.
+        """
+        long_bond = self._treasury("TLT", dv01=-170.0, tenor=17.0)
+        short_bond = self._treasury("SHY", dv01=-19.0, tenor=1.9)
+        res = engine.stress_test_v2([long_bond, short_bond], 200_000, {"Steepener": self.STEEPENER})
+        steep = res["Steepener"]
+        expected = -170.0 * 17.5 + -19.0 * -50.0  # TLT at 17y: 7/20 of +50bp; SHY at 1.9y: -50bp (flat)
+        assert steep["pnl_rate"] == pytest.approx(expected, abs=1)
+        long_only = engine.stress_test_v2([long_bond], 100_000, {"S": self.STEEPENER})["S"]
+        short_only = engine.stress_test_v2([short_bond], 100_000, {"S": self.STEEPENER})["S"]
+        assert long_only["pnl_usd"] < 0 < short_only["pnl_usd"]
+
+    def test_flat_curve_shock_matches_parallel(self, engine):
+        pos = self._treasury("IEF", dv01=-75.0, tenor=7.5)
+        parallel = {"P": {**self.STEEPENER, "rates_bps": 40, "_curve_shocks": None}}
+        flat_curve = {"P": {**self.STEEPENER, "rates_bps": 0,
+                            "_curve_shocks": {"2Y": 40.0, "10Y": 40.0, "30Y": 40.0}}}
+        a = engine.stress_test_v2([pos], 100_000, parallel)["P"]
+        b = engine.stress_test_v2([pos], 100_000, flat_curve)["P"]
+        assert a["pnl_usd"] == b["pnl_usd"]
+
+    def test_key_rate_dv01_takes_precedence(self, engine):
+        pos = self._treasury("BOND", dv01=-100.0, tenor=10.0, krd={2.0: -20.0, 30.0: -80.0})
+        res = engine.stress_test_v2([pos], 100_000, {"S": self.STEEPENER})["S"]
+        assert res["pnl_rate"] == pytest.approx(-20.0 * -50.0 + -80.0 * 50.0, abs=1)
+
+    def test_position_without_location_uses_parallel_fallback(self, engine):
+        pos = self._treasury("X", dv01=-100.0)
+        scenario = {**self.STEEPENER, "rates_bps": 10}
+        res = engine.stress_test_v2([pos], 100_000, {"S": scenario})["S"]
+        assert res["pnl_rate"] == pytest.approx(-1000.0, abs=1)
+
+    def test_pca_slope_scenario_separates_curve_ends(self, engine):
+        """End to end: a PCA slope shock must move the 2Y and 30Y ends apart."""
+        rng = np.random.default_rng(7)
+        n = 500
+        level = rng.normal(0, 0.0005, n)
+        slope = rng.normal(0, 0.0003, n)
+        tenors = {"2Y": -1.0, "5Y": -0.4, "10Y": 0.3, "30Y": 1.0}
+        data = pd.DataFrame({
+            t: 0.04 + np.cumsum(level + w * slope) for t, w in tenors.items()
+        })
+        pca = RiskEngine.pca_curve_scenarios(data)
+        slope_up = pca["Slope (PC2) +2σ"]
+        curve = slope_up["_curve_shocks"]
+        assert np.sign(curve["2Y"]) != np.sign(curve["30Y"])
+        long_bond = self._treasury("TLT", dv01=-170.0, tenor=17.0)
+        short_bond = self._treasury("SHY", dv01=-19.0, tenor=1.9)
+        r_long = engine.stress_test_v2([long_bond], 100_000, {"S": slope_up})["S"]["pnl_rate"]
+        r_short = engine.stress_test_v2([short_bond], 100_000, {"S": slope_up})["S"]["pnl_rate"]
+        assert np.sign(r_long) != np.sign(r_short)

@@ -3,17 +3,19 @@ analytics/risk.py
 Professional portfolio risk measures.
 
 Upgrades over standard textbook:
-  - Annualized return via geometric compounding (not arithmetic)
-  - Geometric Sharpe ratio
+  - Annualized return as the realised compound growth rate (not arithmetic)
+  - Sharpe ratio on that geometric return
   - EWMA volatility (RiskMetrics / JP Morgan)
   - Cornish-Fisher VaR (adjusts for skew & kurtosis)
   - Historical VaR without naive sqrt(t) scaling
-  - PCA-based yield curve stress scenarios (level/slope/curvature)
+  - PCA-based yield curve stress scenarios (level/slope/curvature), applied
+    tenor by tenor through each position's key-rate exposure
   - Multi-factor stress tests: rate + spread + convexity with ½C(Δy)²
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,7 +23,7 @@ import numpy as np
 import pandas as pd
 
 # ──────────────────────────────────────────────
-# Multi-factor stress scenarios (calibrated on historical episodes)
+# Multi-factor stress scenarios (preset by judgement, not estimated from data)
 # ──────────────────────────────────────────────
 
 MACRO_SCENARIOS: dict[str, dict[str, float]] = {
@@ -35,13 +37,70 @@ MACRO_SCENARIOS: dict[str, dict[str, float]] = {
 
 @dataclass(frozen=True)
 class PositionRisk:
-    """Per-position risk sensitivities for multi-factor stress tests."""
+    """
+    Per-position risk sensitivities for multi-factor stress tests.
+
+    Where the rate exposure sits on the curve only matters for non-parallel
+    scenarios (those carrying `_curve_shocks`, e.g. PCA slope or curvature):
+      - key_rate_dv01: {tenor_years: DV01 $}, the exact decomposition, used
+        when available (bonds priced with FixedIncomeEngine.key_rate_durations);
+      - otherwise rate_tenor: the whole DV01 is placed at one point of the curve,
+        typically the position's duration (a single-bucket approximation for ETFs);
+      - otherwise the scenario's parallel `rates_bps` is used.
+    """
     ticker: str
     market_value: float
     dv01: float              # rate DV01 ($)
     spread_dv01: float       # spread DV01 ($), 0 for treasuries
     risk_category: str       # treasury | ig | hy | em | tips
     convexity_dollar: float  # ½ × C × MV for convexity adjustment
+    rate_tenor: float | None = None                 # years
+    key_rate_dv01: dict[float, float] | None = None  # {tenor_years: DV01 $}
+
+
+_TENOR_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([MY])\s*$", re.IGNORECASE)
+
+
+def tenor_to_years(tenor: str | float) -> float:
+    """'6M' -> 0.5, '10Y' -> 10.0; numbers are taken as years."""
+    if isinstance(tenor, (int, float)):
+        return float(tenor)
+    m = _TENOR_RE.match(tenor)
+    if not m:
+        raise ValueError(f"unrecognised tenor {tenor!r}: expected e.g. '6M' or '10Y'")
+    value = float(m.group(1))
+    return value / 12 if m.group(2).upper() == "M" else value
+
+
+def interpolate_curve_shock(curve_shocks: dict[Any, float], tenor_years: float) -> float:
+    """Linear interpolation of a {tenor: bps} shock at tenor_years, flat beyond the ends."""
+    points = sorted((tenor_to_years(k), float(v)) for k, v in curve_shocks.items())
+    if not points:
+        raise ValueError("empty curve shock")
+    xs = [x for x, _ in points]
+    ys = [y for _, y in points]
+    return float(np.interp(tenor_years, xs, ys))
+
+
+def _rate_leg(pos: PositionRisk, parallel_bps: float, curve_shocks: dict[Any, float] | None) -> tuple[float, float]:
+    """
+    (rate P&L in $, effective rate shock in bps) for one position.
+
+    The effective shock is DV01-weighted when key-rate DV01s are used, so that
+    rate P&L = DV01 × shock still holds for the decomposition and convexity.
+    """
+    if curve_shocks:
+        if pos.key_rate_dv01:
+            pnl = sum(
+                krd * interpolate_curve_shock(curve_shocks, tenor)
+                for tenor, krd in pos.key_rate_dv01.items()
+            )
+            total = sum(pos.key_rate_dv01.values())
+            return pnl, (pnl / total if total else 0.0)
+        if pos.rate_tenor is not None:
+            shock = interpolate_curve_shock(curve_shocks, pos.rate_tenor)
+            return pos.dv01 * shock, shock
+    return pos.dv01 * parallel_bps, parallel_bps
 
 
 # ──────────────────────────────────────────────
@@ -287,6 +346,22 @@ class RiskEngine:
         drawdown = (cumulative - rolling_max) / rolling_max
         return float(drawdown.min())
 
+    # ── Geometric return ──
+
+    @staticmethod
+    def annualized_geometric_return(returns: pd.Series, trading_days: int = 252) -> float:
+        """
+        Realised compound annual growth rate: prod(1 + r)^(trading_days / n) - 1.
+        A cumulative loss of 100% or more returns -1.0.
+        """
+        clean = returns.dropna()
+        if len(clean) == 0:
+            return 0.0
+        growth = float((1 + clean).prod())
+        if growth <= 0:
+            return -1.0
+        return growth ** (trading_days / len(clean)) - 1
+
     # ── Full metrics ──
 
     def compute_risk_metrics(
@@ -298,15 +373,15 @@ class RiskEngine:
         """
         Computes the full set of professional risk metrics.
 
-        Annualized return: geometric compounding (1 + mean_daily)^252 - 1
-        Sharpe: geometric Sharpe = (geo_return - rf) / vol
+        Annualized return: realised compound growth, prod(1 + r)^(252 / n) - 1.
+        Compounding the mean daily return instead, (1 + mean)^252 - 1, ignores
+        volatility drag (about sigma^2 / 2 a year) and overstates the return.
+        Sharpe: (geometric return - rf) / vol.
         """
         ann_vol = self.volatility(returns, annualize=True, trading_days=trading_days)
         ewma_vol = self.ewma_volatility(returns, annualize=True, trading_days=trading_days)
 
-        # Geometric annualized return (compound, not arithmetic)
-        mean_daily = float(returns.mean())
-        ann_ret = (1 + mean_daily) ** trading_days - 1
+        ann_ret = self.annualized_geometric_return(returns, trading_days)
 
         # Geometric Sharpe ratio
         sharpe = (ann_ret - self.risk_free_rate) / ann_vol if ann_vol > 0 else None
@@ -375,11 +450,15 @@ class RiskEngine:
         self,
         positions_risk: list[PositionRisk],
         portfolio_value: float,
-        scenarios: dict[str, dict[str, float]] | None = None,
+        scenarios: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, dict]:
         """
         Multi-factor stress test:
           ΔP ≈ -D_rate × Δr - D_spread × Δs + D_be × Δbe + ½ × C × (Δy)²
+
+        A scenario may carry `_curve_shocks` ({tenor: bps}, e.g. from
+        pca_curve_scenarios): Δr is then read off the curve at each position's
+        key rates or rate_tenor instead of using the parallel `rates_bps`.
 
         For TIPS positions, breakeven inflation offsets part of the rate shock:
           y_real = y_nominal - breakeven  →  rising breakeven = TIPS gain
@@ -403,10 +482,12 @@ class RiskEngine:
             total_convexity = 0.0
 
             breakeven_shock = shocks.get("breakeven_bps", 0)
+            raw_curve = shocks.get("_curve_shocks")
+            curve_shocks = raw_curve if isinstance(raw_curve, dict) else None
 
             for pos in positions_risk:
-                # Rate component: DV01 × rate shock
-                rate_pnl = pos.dv01 * shocks["rates_bps"]
+                # Rate component: DV01 × rate shock (read off the curve if non-parallel)
+                rate_pnl, rate_shock = _rate_leg(pos, shocks["rates_bps"], curve_shocks)
 
                 # Spread component: spread_DV01 × spread shock (by category)
                 spread_key = spread_key_map.get(pos.risk_category)
@@ -425,10 +506,10 @@ class RiskEngine:
                 # convexity_dollar already includes the ½ factor
                 # For TIPS, Δy_real = Δr_nominal - Δbreakeven
                 if pos.risk_category == "tips":
-                    effective_rate_shock = shocks["rates_bps"] - breakeven_shock
+                    effective_rate_shock = rate_shock - breakeven_shock
                     total_shock_decimal = effective_rate_shock / 10_000
                 else:
-                    total_shock_decimal = (shocks["rates_bps"] + spread_shock) / 10_000
+                    total_shock_decimal = (rate_shock + spread_shock) / 10_000
                 convexity_pnl = pos.convexity_dollar * total_shock_decimal ** 2
 
                 rate_pnl = round(rate_pnl, 2)
@@ -503,12 +584,15 @@ class RiskEngine:
             shock = pc * pc_std * n_std
             label = component_names.get(i, f"PC{i+1}")
 
-            # Up scenario
+            # Up scenario. rates_bps (the average shock) is only a fallback for
+            # positions with no curve location; stress_test_v2 applies
+            # _curve_shocks tenor by tenor wherever it can.
             scenarios[f"{label} +{n_std:.0f}σ"] = {
-                "rates_bps": float(np.mean(shock)),  # average parallel shock
+                "rates_bps": float(np.mean(shock)),
                 "ig_spread_bps": 0,
                 "hy_spread_bps": 0,
                 "em_spread_bps": 0,
+                "breakeven_bps": 0,
                 "_curve_shocks": {
                     tenors[j]: round(float(shock[j]), 1)
                     for j in range(len(tenors))
@@ -521,6 +605,7 @@ class RiskEngine:
                 "ig_spread_bps": 0,
                 "hy_spread_bps": 0,
                 "em_spread_bps": 0,
+                "breakeven_bps": 0,
                 "_curve_shocks": {
                     tenors[j]: round(float(-shock[j]), 1)
                     for j in range(len(tenors))
